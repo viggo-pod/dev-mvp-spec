@@ -1,0 +1,20 @@
+[
+  {"query": "初始化一个 schema 4 MVP 规格工作区并配对实现仓库", "should_trigger": true},
+  {"query": "$dev-mvp-spec --check /path/to/project-spec", "should_trigger": true},
+  {"query": "迁移旧的 MVP spec 项目到最新状态机", "should_trigger": true},
+  {"query": "Initialize a paired schema 4 spec workspace and implementation repo for my new SaaS MVP", "should_trigger": true},
+  {"query": "查看当前 MVP spec 项目里所有 Task、Finding、Review 和 Audit 的状态计数", "should_trigger": true},
+  {"query": "帮我暂停当前正在跑的 MVP 规格任务 T03，等接口定了再恢复", "should_trigger": true},
+  {"query": "Archive completed task T01 in the spec workspace and verify global checks still pass", "should_trigger": true},
+  {"query": "签发并封存任务 T04 的 handoff authority anchor，准备派发给实现子代理", "should_trigger": true},
+  {"query": "Run $dev-mvp-spec --doctor to inspect package, registry, and handoff health", "should_trigger": true},
+  {"query": "继续推进这个双工作区 MVP 项目里优先级最高的就绪任务", "should_trigger": true},
+  {"query": "初始化一个由 TODOs.md 治理的 schema 6 review-loop 项目", "should_trigger": false},
+  {"query": "做一个单轮 quick-test 快速验证并输出单元报告", "should_trigger": false},
+  {"query": "用 md-review 审查这份 PRD 文档有没有逻辑矛盾", "should_trigger": false},
+  {"query": "运行单元测试并修复登录接口的 500 报错", "should_trigger": false},
+  {"query": "帮我把当前分支的代码 rebase 到 main 并解决冲突", "should_trigger": false},
+  {"query": "Review this pull request diff for coding standards and spec drift", "should_trigger": false},
+  {"query": "写一份新的 REST API 文档并给出 curl 示例", "should_trigger": false},
+  {"query": "查看 helper 全局技能菜单", "should_trigger": false}
+]

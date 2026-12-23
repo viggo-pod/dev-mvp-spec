@@ -1,0 +1,4 @@
+interface:
+  display_name: "MVP Spec Workflow"
+  short_description: "Manage schema 4 MVP specification and implementation pairs"
+  default_prompt: "Use $dev-mvp-spec with no mode flag and explain session modes, CLI modes, path resolution, and schema migration."

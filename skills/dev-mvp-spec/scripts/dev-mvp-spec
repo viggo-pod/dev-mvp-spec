@@ -1,0 +1,1266 @@
+#!/usr/bin/env python3
+"""Initialize, list, check, inspect, pause, resume, or archive dev-mvp-spec projects."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from handoff_contract import ACTIVE_STATES, duplicate_active, issued_digest, load_handoffs, load_verification, public_record, select_task, validate_contract, valid_handoff_id
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+    import msvcrt
+
+
+SCHEMA = "4"
+PROJECT_REGISTRY_SCHEMA = 1
+SPEC_START = f"<!-- dev-mvp-spec:rules:start schema={SCHEMA} -->"
+SPEC_END = "<!-- dev-mvp-spec:rules:end -->"
+IMPL_START = f"<!-- dev-mvp-spec:implementation:start schema={SCHEMA} -->"
+IMPL_END = "<!-- dev-mvp-spec:implementation:end -->"
+WORKSPACE_MARKER = f"<!-- dev-mvp-spec:workspace schema={SCHEMA} -->"
+TASK_MARKER = f"<!-- dev-mvp-spec:tasks schema={SCHEMA} -->"
+EVIDENCE_MARKER = f"<!-- dev-mvp-spec:evidence schema={SCHEMA} -->"
+FINDING_MARKER = f"<!-- dev-mvp-spec:findings schema={SCHEMA} -->"
+PLAN_MARKER = f"<!-- dev-mvp-spec:stages schema={SCHEMA} -->"
+DELIVERY_MARKER = f"<!-- dev-mvp-spec:deliveries schema={SCHEMA} -->"
+STAGE_MARKER = f"<!-- dev-mvp-spec:progress schema={SCHEMA} -->"
+REQUIRED_DOCS = (
+    "GOAL.md", "PRD.md", "feature-doc.md", "code-design.md", "implementation-plan.md",
+    "TODOs.md", "PROGRESS.md", "RETROSPECTIVE.md", "workflow-optimization.md",
+)
+CODE_SUFFIXES = {".c", ".cc", ".cpp", ".go", ".java", ".js", ".jsx", ".py", ".rs", ".ts", ".tsx"}
+IGNORED_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".cache", "artifacts"}
+TASK_STATES = ("pending", "active", "paused", "blocked", "deferred", "complete")
+FINDING_STATES = ("pending", "in_progress", "blocked", "resolved", "ignored")
+TERMINAL_FINDINGS = {"resolved", "ignored"}
+REVIEWS = {"pending", "clean"}
+PRIORITIES = {"none", "P0", "P1", "P2", "P3"}
+BLOCKER_TYPES = {"none", "task", "shared", "external", "decision"}
+FINDING_SOURCES = {"review", "audit", "verification"}
+SPEC_FILES = {"AGENTS.md", "README.md", *REQUIRED_DOCS}
+TASK_HEADER = [
+    "ID", "Task", "Delivery", "Stage", "Priority", "State", "Dependencies",
+    "Authority inputs", "Implementation scope", "Acceptance", "Blocker type",
+    "Blockers", "Resume condition", "Disposition",
+]
+EVIDENCE_HEADER = ["Task ID", "Input revision", "Review", "Audit", "Final revision", "Checks", "Evidence"]
+FINDING_HEADER = ["ID", "Task ID", "Source", "Status", "Expected", "Actual", "Scope", "Evidence", "Resolution", "Disposition"]
+PLAN_HEADER = ["Delivery", "Stage", "Order", "Dependencies", "Gate"]
+DELIVERY_HEADER = ["Delivery", "State", "Stages", "Acceptance", "Evidence", "Disposition"]
+STAGE_HEADER = ["Delivery", "Stage", "State", "Current task", "Blocker type", "Blockers", "Resume condition", "Evidence", "Disposition"]
+DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+GIT_PATTERN = re.compile(r"^git:[0-9a-f]{7,40}$")
+
+
+@dataclass(frozen=True)
+class Issue:
+    path: Path
+    line: int
+    code: str
+    message: str
+
+
+@dataclass
+class Row:
+    cells: list[str]
+    line: int
+
+
+@dataclass
+class Project:
+    spec: Path
+    implementation: Path
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def clean(value: str) -> str:
+    value = value.strip()
+    return value[1:-1].strip() if len(value) >= 2 and value.startswith("`") and value.endswith("`") else value
+
+
+def is_none(value: str) -> bool:
+    return clean(value).lower() == "none"
+
+
+def valid_disposition(value: str) -> bool:
+    fields: dict[str, str] = {}
+    for item in clean(value).split(";"):
+        key, separator, content = item.partition("=")
+        if separator:
+            fields[key.strip().lower()] = content.strip()
+    return all(fields.get(key) and not is_none(fields[key]) for key in ("source", "reason", "evidence"))
+
+
+def atomic_write(path: Path, content: str) -> None:
+    # 临时文件与目标位于同一目录，确保替换保持原子性。
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary_path = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def locked_file(path: Path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "r+b", buffering=0) as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            if os.fstat(lock.fileno()).st_size == 0:
+                lock.write(b"\0")
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            else:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def canonical(name: str) -> str:
+    return read_text(Path(__file__).resolve().parents[1] / "docs" / name).strip()
+
+
+def spec_rules() -> str:
+    return f"{SPEC_START}\n{canonical('AGENTS-MVP-SPEC.md')}\n{SPEC_END}"
+
+
+def implementation_rules(relative_spec: str) -> str:
+    return f"{IMPL_START}\n{canonical('AGENTS-MVP-IMPLEMENTATION.md')}\n\n- Specification workspace: `{relative_spec}`\n{IMPL_END}"
+
+
+def split_row(line: str) -> list[str]:
+    line = line.strip()
+    if not line.startswith("|") or not line.endswith("|"):
+        return []
+    return [cell.replace("\\|", "|").strip() for cell in re.split(r"(?<!\\)\|", line[1:-1])]
+
+
+def issue(issues: list[Issue], path: Path, line: int, code: str, message: str) -> None:
+    issues.append(Issue(path, max(1, line), code, message))
+
+
+def parse_table(path: Path, marker: str, header: list[str], issues: list[Issue], code: str) -> list[Row]:
+    if not path.is_file():
+        issue(issues, path, 1, code, "missing authority document")
+        return []
+    lines = read_text(path).splitlines()
+    markers = [index for index, line in enumerate(lines) if line.strip() == marker]
+    if len(markers) != 1:
+        issue(issues, path, 1, code, f"expected exactly one marker: {marker}")
+        return []
+    index = markers[0] + 1
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    if index >= len(lines) or split_row(lines[index]) != header:
+        issue(issues, path, index + 1, code, f"expected table header: {' | '.join(header)}")
+        return []
+    index += 1
+    if index >= len(lines) or len(split_row(lines[index])) != len(header) or not all(re.fullmatch(r":?-{3,}:?", cell) for cell in split_row(lines[index])):
+        issue(issues, path, index + 1, code, "expected Markdown table separator")
+        return []
+    rows: list[Row] = []
+    for line_number in range(index + 1, len(lines)):
+        cells = split_row(lines[line_number])
+        if not cells:
+            break
+        if len(cells) != len(header):
+            issue(issues, path, line_number + 1, code, "table row has the wrong column count")
+        else:
+            rows.append(Row(cells, line_number + 1))
+    return rows
+
+
+def parse_json_list(value: str, path: Path, line: int, name: str, issues: list[Issue]) -> list[str]:
+    try:
+        parsed = json.loads(clean(value))
+    except json.JSONDecodeError:
+        issue(issues, path, line, "MVS220", f"{name} must be a JSON array")
+        return []
+    if not isinstance(parsed, list) or any(not isinstance(item, str) or not item for item in parsed):
+        issue(issues, path, line, "MVS220", f"{name} must be a JSON string array")
+        return []
+    if len(parsed) != len(set(parsed)):
+        issue(issues, path, line, "MVS221", f"{name} contains duplicates")
+    return parsed
+
+
+def valid_relative(value: str) -> bool:
+    path = PurePosixPath(value)
+    return bool(value) and not path.is_absolute() and ".." not in path.parts
+
+
+def validate_specs(root: Path, values: list[str], path: Path, line: int, name: str, issues: list[Issue]) -> None:
+    for value in values:
+        if value.startswith("path:"):
+            relative = value[5:]
+            if not valid_relative(relative):
+                issue(issues, path, line, "MVS222", f"{name} has invalid path {value}")
+            elif not (root / relative).exists():
+                issue(issues, path, line, "MVS223", f"{name} references missing path {relative}")
+            else:
+                candidate = (root / relative).resolve()
+                if candidate != root.resolve() and not candidate.is_relative_to(root.resolve()):
+                    issue(issues, path, line, "MVS226", f"{name} escapes its workspace through {relative}")
+        elif not value.startswith("external:") or not value[9:]:
+            issue(issues, path, line, "MVS224", f"{name} has unsupported entry {value}")
+
+
+def git_files(root: Path, relative: str) -> list[Path] | None:
+    result = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", relative],
+        check=False, capture_output=True,
+    )
+    if result.returncode != 0:
+        return None
+    return [root / item.decode("utf-8", "surrogateescape") for item in result.stdout.split(b"\0") if item]
+
+
+def filesystem_files(path: Path) -> list[Path]:
+    if path.is_symlink() or path.is_file():
+        return [path]
+    if not path.is_dir():
+        return []
+    return [item for item in path.rglob("*") if (item.is_file() or item.is_symlink()) and not any(part in IGNORED_DIRS for part in item.relative_to(path).parts)]
+
+
+def digest_specs(root: Path, specs: list[str]) -> str:
+    digest = hashlib.sha256()
+    files: set[Path] = set()
+    for spec in specs:
+        digest.update(f"spec\0{spec}\0".encode())
+        if spec.startswith("path:"):
+            relative = spec[5:]
+            candidates = git_files(root, relative)
+            files.update(candidates if candidates is not None else filesystem_files(root / relative))
+    for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            digest.update(f"link\0{relative}\0{os.readlink(path)}\0".encode())
+        elif path.is_file():
+            digest.update(f"file\0{relative}\0".encode())
+            digest.update(path.read_bytes())
+            digest.update(b"\0")
+    return f"sha256:{digest.hexdigest()}"
+
+
+def registry_path() -> Path:
+    override = os.environ.get("DEV_MVP_SPEC_STATE_DIR")
+    if override:
+        root = Path(override).expanduser()
+    else:
+        state_home = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")).expanduser()
+        root = state_home / "codex" / "dev-mvp-spec"
+    return root / "projects.json"
+
+
+def handoff_anchor_path(spec: Path, handoff_id: str) -> Path:
+    state_root = registry_path().parent.resolve()
+    spec_root = spec.resolve()
+    project = parse_workspace(spec, [])
+    if state_root == spec_root or state_root.is_relative_to(spec_root) or (project and (state_root == project.implementation or state_root.is_relative_to(project.implementation))):
+        raise ValueError("authority state directory must be outside both project workspaces")
+    project_key = hashlib.sha256(str(spec.resolve()).encode()).hexdigest()
+    return state_root / "handoffs" / project_key / f"{handoff_id}.json"
+
+
+def canonical_payload_digest(payload: object) -> str:
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+
+def issued_history_digest(record: dict[str, object]) -> str:
+    history = record.get("state_history")
+    first = history[0] if isinstance(history, list) and history else None
+    return canonical_payload_digest([first])
+
+
+def worktree_dirty_paths(root: Path) -> list[str]:
+    result = subprocess.run(["git", "-C", str(root), "status", "--porcelain=v1", "-z", "--untracked-files=all"], check=False, capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(f"workspace requires a readable Git worktree: {root}")
+    paths: list[str] = []
+    entries = result.stdout.split("\0")
+    index = 0
+    while index < len(entries) and entries[index]:
+        entry = entries[index]
+        status = entry[:2]
+        paths.append(entry[3:])
+        if "R" in status or "C" in status:
+            index += 1
+            if index < len(entries) and entries[index]:
+                paths.append(entries[index])
+        index += 1
+    return sorted(set(paths))
+
+
+def handoff_infrastructure_paths(record: dict[str, object]) -> set[str]:
+    handoff_id = str(record.get("handoff_id", ""))
+    return {f"handoffs/{handoff_id}.json", f"handoffs/verifications/{handoff_id}.json"}
+
+
+def handoff_anchor_errors(spec: Path, record: dict[str, object], verification: dict[str, object] | None) -> list[str]:
+    handoff_id = record.get("handoff_id")
+    if not valid_handoff_id(handoff_id):
+        return ["handoff authority anchor cannot resolve an unsafe handoff_id"]
+    path = handoff_anchor_path(spec, handoff_id)
+    if not path.is_file():
+        return ["handoff is not sealed in the out-of-project authority store"]
+    anchor = json.loads(read_text(path))
+    expected = {"framework": "dev-mvp-spec", "project_path": str(spec.resolve()), "handoff_id": handoff_id, "issued_digest": record.get("issued_digest"), "issued_history_digest": issued_history_digest(record)}
+    errors: list[str] = []
+    if not isinstance(anchor, dict) or any(anchor.get(key) != value for key, value in expected.items()):
+        errors.append("sealed handoff authority differs from the project record")
+    if record.get("handoff_state") == "verified" and (verification is None or anchor.get("verification_digest") != canonical_payload_digest(verification)):
+        errors.append("verification receipt is not sealed in the out-of-project authority store")
+    if record.get("handoff_state") == "verified" and anchor.get("state_history_digest") != canonical_payload_digest(record.get("state_history")):
+        errors.append("verified state history differs from the sealed authority")
+    project = parse_workspace(spec, [])
+    if project is None:
+        return errors + ["workspace metadata cannot resolve the implementation root"]
+    spec_dirty = [item for item in worktree_dirty_paths(spec) if item not in handoff_infrastructure_paths(record)]
+    implementation_dirty = worktree_dirty_paths(project.implementation)
+    if spec_dirty or implementation_dirty:
+        errors.append("worktree contains unsealed changes outside handoff infrastructure: " + ", ".join([f"spec:{item}" for item in spec_dirty] + [f"implementation:{item}" for item in implementation_dirty]))
+    return errors
+
+
+def seal_handoff(spec: Path, task_id: str) -> int:
+    records, load_errors = load_handoffs(spec)
+    selected = select_task(records, task_id)
+    active_selected = [record for record in selected if record.get("handoff_state") in ACTIVE_STATES]
+    if active_selected:
+        selected = active_selected
+    elif selected:
+        selected = [max(selected, key=lambda record: str(record.get("issued_at", "")))]
+    if load_errors or len(selected) != 1:
+        for error in load_errors:
+            print(f"handoff: {error}", file=sys.stderr)
+        print(f"dev-mvp-spec: expected exactly one handoff for task {task_id}; found {len(selected)}", file=sys.stderr)
+        return 1
+    record = selected[0]
+    verification, _ = load_verification(spec, record)
+    errors = mvp_handoff_errors(spec, record, duplicate_active(records), require_anchor=False)
+    if errors:
+        for error in errors:
+            print(f"handoff: {error}", file=sys.stderr)
+        return 1
+    project = parse_workspace(spec, [])
+    if project is None:
+        print("dev-mvp-spec: workspace metadata cannot resolve the implementation root", file=sys.stderr)
+        return 1
+    spec_dirty = [item for item in worktree_dirty_paths(spec) if item not in handoff_infrastructure_paths(record)]
+    implementation_dirty = worktree_dirty_paths(project.implementation)
+    if spec_dirty or implementation_dirty:
+        print("dev-mvp-spec: seal requires clean worktrees outside handoff infrastructure", file=sys.stderr)
+        return 1
+    handoff_id = str(record["handoff_id"])
+    expected_anchor: dict[str, object] = {"framework": "dev-mvp-spec", "project_path": str(spec.resolve()), "handoff_id": handoff_id, "issued_digest": record["issued_digest"], "issued_history_digest": issued_history_digest(record)}
+    if record.get("handoff_state") not in {"issued", "verified"}:
+        print("dev-mvp-spec: seal requires an issued or verified handoff", file=sys.stderr)
+        return 1
+    path = handoff_anchor_path(spec, handoff_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        path.parent.chmod(0o700)
+    with locked_file(path.with_suffix(".lock")):
+        if path.exists():
+            anchor = json.loads(read_text(path))
+            if not isinstance(anchor, dict) or any(anchor.get(key) != value for key, value in expected_anchor.items()):
+                print("dev-mvp-spec: existing sealed authority is immutable and differs from this handoff", file=sys.stderr)
+                return 1
+        else:
+            anchor = expected_anchor.copy()
+        if record.get("handoff_state") == "verified" and verification is not None:
+            verification_digest = canonical_payload_digest(verification)
+            if anchor.get("verification_digest") not in (None, verification_digest):
+                print("dev-mvp-spec: existing sealed verification is immutable and differs from this receipt", file=sys.stderr)
+                return 1
+            anchor["verification_digest"] = verification_digest
+            anchor["state_history_digest"] = canonical_payload_digest(record.get("state_history"))
+        atomic_write(path, json.dumps(anchor, indent=2, sort_keys=True) + "\n")
+    print(f"Sealed handoff authority: {handoff_id}")
+    return 0
+
+
+def load_registry() -> list[dict[str, str]]:
+    path = registry_path()
+    if not path.exists():
+        return []
+    payload = json.loads(read_text(path))
+    if not isinstance(payload, dict) or payload.get("schema") != PROJECT_REGISTRY_SCHEMA or not isinstance(payload.get("projects"), list):
+        raise ValueError(f"invalid project registry: {path}")
+    projects: list[dict[str, str]] = []
+    for entry in payload["projects"]:
+        if not isinstance(entry, dict) or any(not isinstance(entry.get(key), str) for key in ("specification", "implementation", "schema")):
+            raise ValueError(f"invalid project registry entry: {path}")
+        projects.append({key: entry[key] for key in ("specification", "implementation", "schema")})
+    return projects
+
+
+def detect_schema(spec: Path) -> str:
+    if not spec.is_dir():
+        return "unavailable"
+    versions = set()
+    for name in ("AGENTS.md", "GOAL.md"):
+        path = spec / name
+        if path.is_file():
+            versions.update(re.findall(r"dev-mvp-spec:(?:rules:start|workspace) schema=([0-9]+)", read_text(path)))
+    return versions.pop() if len(versions) == 1 else "1" if (spec / "AGENTS.md").is_file() else "unknown"
+
+
+def register(project: Project) -> None:
+    path = registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with locked_file(path.with_suffix(".lock")):
+        projects = load_registry()
+        specification = str(project.spec.resolve())
+        projects = [entry for entry in projects if entry["specification"] != specification]
+        projects.append({"specification": specification, "implementation": str(project.implementation.resolve()), "schema": detect_schema(project.spec)})
+        projects.sort(key=lambda entry: entry["specification"])
+        atomic_write(path, json.dumps({"schema": PROJECT_REGISTRY_SCHEMA, "projects": projects}, indent=2) + "\n")
+
+
+def list_projects() -> int:
+    print("Dev MVP Spec projects:")
+    projects = load_registry()
+    if not projects:
+        print("- none")
+    for entry in projects:
+        schema = detect_schema(Path(entry["specification"]))
+        status_value = "stale/unavailable" if schema == "unavailable" or not Path(entry["implementation"]).is_dir() else "available"
+        print(f"- {entry['specification']}: implementation={entry['implementation']}, schema={schema}, status={status_value}")
+        if status_value != "available":
+            print(f"  cleanup: remove this exact path from {registry_path()} after manual verification")
+    return 0
+
+
+def parse_workspace(spec: Path, issues: list[Issue]) -> Project | None:
+    path = spec / "GOAL.md"
+    if not path.is_file():
+        issue(issues, path, 1, "MVS100", "missing GOAL.md")
+        return None
+    lines = read_text(path).splitlines()
+    markers = [index for index, line in enumerate(lines) if line.strip() == WORKSPACE_MARKER]
+    if len(markers) != 1:
+        issue(issues, path, 1, "MVS101", f"expected exactly one marker: {WORKSPACE_MARKER}")
+        return None
+    fields: dict[str, str] = {}
+    for line in lines[markers[0] + 1 : markers[0] + 7]:
+        match = re.fullmatch(r"- (Specification root|Implementation root): `([^`]+)`", line.strip())
+        if match:
+            fields[match.group(1)] = match.group(2)
+    implementation = fields.get("Implementation root")
+    if fields.get("Specification root") != "." or not implementation:
+        issue(issues, path, markers[0] + 1, "MVS102", "workspace metadata requires specification root . and implementation root")
+        return None
+    if Path(implementation).is_absolute():
+        issue(issues, path, markers[0] + 1, "MVS102", "implementation root must be relative")
+        return None
+    resolved = (spec / implementation).resolve()
+    if resolved.parent != spec.resolve().parent or resolved == spec.resolve():
+        issue(issues, path, markers[0] + 1, "MVS102", "implementation root must be a sibling workspace")
+        return None
+    return Project(spec.resolve(), resolved)
+
+
+def check_block(path: Path, start: str, end: str, expected: str, issues: list[Issue], code: str) -> None:
+    if not path.is_file():
+        issue(issues, path, 1, code, "missing AGENTS.md")
+        return
+    text = read_text(path)
+    if text.count(start) != 1 or text.count(end) != 1:
+        issue(issues, path, 1, code, "expected exactly one managed rules block")
+        return
+    begin = text.index(start)
+    finish = text.index(end, begin) + len(end)
+    if text[begin:finish].strip() != expected:
+        issue(issues, path, text[:begin].count("\n") + 1, code, "managed rules block differs from the canonical template")
+
+
+def refresh_block(path: Path, start: str, end: str, replacement: str, workspace: Path) -> bool:
+    if not path.exists():
+        atomic_write(path, replacement + "\n")
+        return True
+    text = read_text(path)
+    if text.count(start) != 1 or text.count(end) != 1:
+        print(f"Initialization refused: unmanaged AGENTS.md at {path}", file=sys.stderr)
+        return False
+    begin = text.index(start)
+    finish = text.index(end, begin) + len(end)
+    updated = f"{text[:begin]}{replacement}{text[finish:]}"
+    if updated == text:
+        return True
+    fingerprint = hashlib.sha256(text.encode()).hexdigest()[:12]
+    backup = workspace / ".dev-mvp-spec" / "backups" / f"AGENTS.{fingerprint}.old.md"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    if not backup.exists():
+        atomic_write(backup, text)
+    atomic_write(path, updated)
+    return True
+
+
+def valid_revision(root: Path, revision: str, scopes: list[str]) -> bool:
+    if DIGEST_PATTERN.fullmatch(revision):
+        return revision == digest_specs(root, scopes)
+    if not GIT_PATTERN.fullmatch(revision):
+        return False
+    commit = revision[4:]
+    if subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{commit}^{{commit}}"], check=False, capture_output=True).returncode != 0:
+        return False
+    paths = [value[5:] for value in scopes if value.startswith("path:")]
+    if not paths:
+        return False
+    if subprocess.run(["git", "-C", str(root), "diff", "--quiet", commit, "--", *paths], check=False).returncode != 0:
+        return False
+    untracked = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "--", *paths],
+        check=False, capture_output=True, text=True,
+    )
+    return untracked.returncode == 0 and not untracked.stdout.strip()
+
+
+def check_project(spec: Path, explicit_impl: Path | None = None, task_filter: str | None = None, emit: bool = True) -> tuple[Project | None, list[Issue], dict[str, int]]:
+    issues: list[Issue] = []
+    agents = spec / "AGENTS.md"
+    if agents.is_file() and "dev-review-loop:rules:start" in read_text(agents):
+        issue(issues, agents, 1, "MVS900", "framework-conflict: dev-review-loop already manages this project")
+        return emit_result(spec, None, issues, {}, task_filter, emit)
+    if detect_schema(spec) != SCHEMA:
+        issue(issues, spec / "AGENTS.md", 1, "MVS000", f"schema must be {SCHEMA}; migrate the project with $dev-mvp-spec --migrate <spec-path>")
+        return emit_result(spec, None, issues, {}, task_filter, emit)
+    project = parse_workspace(spec, issues)
+    if project and explicit_impl and project.implementation != explicit_impl.resolve():
+        issue(issues, spec / "GOAL.md", 1, "MVS103", "explicit implementation path differs from workspace metadata")
+    if project and not project.implementation.is_dir():
+        issue(issues, project.implementation, 1, "MVS104", "paired implementation workspace is missing")
+    for name in REQUIRED_DOCS:
+        path = spec / name
+        if not path.is_file() or not read_text(path).strip():
+            issue(issues, path, 1, "MVS001", "missing or empty authority")
+    check_block(spec / "AGENTS.md", SPEC_START, SPEC_END, spec_rules(), issues, "MVS002")
+    if project and project.implementation.is_dir():
+        relative_spec = os.path.relpath(spec, project.implementation)
+        check_block(project.implementation / "AGENTS.md", IMPL_START, IMPL_END, implementation_rules(relative_spec), issues, "MVS003")
+    for path in spec.rglob("*"):
+        if any(part.startswith(".") for part in path.relative_to(spec).parts):
+            continue
+        relative_path = path.relative_to(spec)
+        is_handoff = path.suffix == ".json" and (
+            (len(relative_path.parts) == 2 and relative_path.parts[0] == "handoffs")
+            or (len(relative_path.parts) == 3 and relative_path.parts[:2] == ("handoffs", "verifications"))
+        )
+        if path.is_file() and not is_handoff and not (relative_path.parts[0] == "archive" and relative_path.suffix == ".md") and (relative_path.as_posix() not in SPEC_FILES or path.suffix.lower() in CODE_SUFFIXES):
+            issue(issues, path, 1, "MVS004", "file is outside the specification-workspace allowlist")
+
+    todo, plan, progress = spec / "TODOs.md", spec / "implementation-plan.md", spec / "PROGRESS.md"
+    task_rows = parse_table(todo, TASK_MARKER, TASK_HEADER, issues, "MVS200")
+    evidence_rows = parse_table(todo, EVIDENCE_MARKER, EVIDENCE_HEADER, issues, "MVS201")
+    finding_rows = parse_table(todo, FINDING_MARKER, FINDING_HEADER, issues, "MVS202")
+    archived_ids: set[str] = set()
+    for archive_path in sorted((spec / "archive").glob("TODOs-*.md")) if (spec / "archive").is_dir() else []:
+        archived_tasks = parse_table(archive_path, TASK_MARKER, TASK_HEADER, issues, "MVS200")
+        archived_evidence = parse_table(archive_path, EVIDENCE_MARKER, EVIDENCE_HEADER, issues, "MVS201")
+        archived_findings = parse_table(archive_path, FINDING_MARKER, FINDING_HEADER, issues, "MVS202")
+        if any(row.cells[5] != "complete" for row in archived_tasks):
+            issue(issues, archive_path, 1, "MVS250", "only complete tasks may be archived")
+        archived_ids.update(row.cells[0] for row in archived_tasks)
+        task_rows.extend(archived_tasks)
+        evidence_rows.extend(archived_evidence)
+        finding_rows.extend(archived_findings)
+    plan_rows = parse_table(plan, PLAN_MARKER, PLAN_HEADER, issues, "MVS300")
+    delivery_rows = parse_table(progress, DELIVERY_MARKER, DELIVERY_HEADER, issues, "MVS301")
+    stage_rows = parse_table(progress, STAGE_MARKER, STAGE_HEADER, issues, "MVS302")
+    tasks = {row.cells[0]: row for row in task_rows}
+    evidence = {row.cells[0]: row for row in evidence_rows}
+    plans = {(row.cells[0], row.cells[1]): row for row in plan_rows}
+    stages = {(row.cells[0], row.cells[1]): row for row in stage_rows}
+    deliveries = {row.cells[0]: row for row in delivery_rows}
+    if len(tasks) != len(task_rows): issue(issues, todo, 1, "MVS203", "task IDs must be unique")
+    if not task_filter and (len(evidence) != len(evidence_rows) or set(evidence) != set(tasks)): issue(issues, todo, 1, "MVS205", "task and evidence mappings differ")
+    if not task_filter and len(plans) != len(plan_rows): issue(issues, plan, 1, "MVS303", "delivery-stage pairs must be unique")
+    if not task_filter and (len(stages) != len(stage_rows) or set(stages) != set(plans)): issue(issues, progress, 1, "MVS305", "stage plan and progress mappings differ")
+    if not task_filter and (len(deliveries) != len(delivery_rows) or {row.cells[0] for row in plan_rows} != set(deliveries)): issue(issues, progress, 1, "MVS307", "delivery and stage mappings differ")
+    selected = {task_filter} if task_filter else set(tasks)
+    if task_filter and task_filter not in tasks:
+        issue(issues, todo, 1, "MVS204", f"unknown task {task_filter}")
+        selected = set()
+    dependency_map: dict[str, list[str]] = {}
+    scope_map: dict[str, list[str]] = {}
+    state_map = {identifier: row.cells[5] for identifier, row in tasks.items()}
+    for identifier, row in tasks.items():
+        dependencies = parse_json_list(row.cells[6], todo, row.line, "Dependencies", [])
+        scopes = parse_json_list(row.cells[8], todo, row.line, "Implementation scope", [])
+        dependency_map[identifier], scope_map[identifier] = dependencies, scopes
+
+    if task_filter and task_filter in tasks:
+        pending = [task_filter]
+        while pending:
+            dependency = pending.pop()
+            for candidate in dependency_map.get(dependency, []):
+                if candidate in tasks and candidate not in selected:
+                    selected.add(candidate)
+                    pending.append(candidate)
+        for identifier in selected:
+            if sum(row.cells[0] == identifier for row in evidence_rows) != 1:
+                issue(issues, todo, 1, "MVS205", f"task {identifier} requires exactly one evidence row")
+
+    for identifier, row in tasks.items():
+        if identifier not in selected:
+            continue
+        dependencies = parse_json_list(row.cells[6], todo, row.line, "Dependencies", issues)
+        inputs = parse_json_list(row.cells[7], todo, row.line, "Authority inputs", issues)
+        scopes = parse_json_list(row.cells[8], todo, row.line, "Implementation scope", issues)
+        delivery, stage, priority, state = row.cells[2:6]
+        if not identifier or not row.cells[1] or not row.cells[9]: issue(issues, todo, row.line, "MVS206", "task ID, description, and acceptance are required")
+        if (delivery, stage) not in plans: issue(issues, todo, row.line, "MVS206", f"task {identifier} references unknown delivery-stage")
+        if priority not in PRIORITIES: issue(issues, todo, row.line, "MVS207", f"task {identifier} has invalid priority {priority}")
+        if state not in TASK_STATES: issue(issues, todo, row.line, "MVS208", f"task {identifier} has invalid state {state}")
+        validate_specs(spec, inputs, todo, row.line, "Authority inputs", issues)
+        if project: validate_specs(project.implementation, scopes, todo, row.line, "Implementation scope", issues)
+        if not inputs or not scopes: issue(issues, todo, row.line, "MVS225", f"task {identifier} requires authority inputs and implementation scope")
+        for dependency in dependencies:
+            if dependency not in tasks or dependency == identifier: issue(issues, todo, row.line, "MVS209", f"task {identifier} has invalid dependency {dependency}")
+        blocker_type, blockers, resume, disposition = row.cells[10:14]
+        if blocker_type not in BLOCKER_TYPES: issue(issues, todo, row.line, "MVS210", f"task {identifier} has invalid blocker type {blocker_type}")
+        if state == "blocked" and (blocker_type == "none" or is_none(blockers) or is_none(resume)): issue(issues, todo, row.line, "MVS211", f"blocked task {identifier} requires blocker fields")
+        if state != "blocked" and (blocker_type != "none" or not is_none(blockers) or not is_none(resume)): issue(issues, todo, row.line, "MVS212", f"non-blocked task {identifier} must clear blocker fields")
+        if state == "deferred" and not valid_disposition(disposition): issue(issues, todo, row.line, "MVS213", f"deferred task {identifier} requires structured disposition")
+        if state == "active" and any(state_map.get(dependency) != "complete" for dependency in dependencies): issue(issues, todo, row.line, "MVS214", f"active task {identifier} has incomplete dependencies")
+
+    plan_dependencies: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    orders: set[int] = set()
+    for key, row in plans.items():
+        try:
+            order = int(row.cells[2])
+            if order < 0 or order in orders: raise ValueError
+            orders.add(order)
+        except ValueError:
+            issue(issues, plan, row.line, "MVS308", f"stage {key[0]}/{key[1]} has invalid or duplicate order")
+        raw_dependencies = parse_json_list(row.cells[3], plan, row.line, "Stage dependencies", issues)
+        parsed_dependencies: list[tuple[str, str]] = []
+        for dependency in raw_dependencies:
+            parts = dependency.split("/", 1)
+            candidate = (parts[0], parts[1]) if len(parts) == 2 else ("", "")
+            if candidate not in plans or candidate == key:
+                issue(issues, plan, row.line, "MVS309", f"stage {key[0]}/{key[1]} has invalid dependency {dependency}")
+            else:
+                parsed_dependencies.append(candidate)
+        plan_dependencies[key] = parsed_dependencies
+        if not row.cells[4]: issue(issues, plan, row.line, "MVS309", f"stage {key[0]}/{key[1]} requires a gate")
+
+    finding_ids: set[str] = set()
+    finding_states: dict[str, list[str]] = {identifier: [] for identifier in tasks}
+    for row in finding_rows:
+        finding_id, task_id, source, status, expected, actual, scope, finding_evidence, resolution, disposition = row.cells
+        if task_filter and task_id not in selected:
+            continue
+        if not finding_id or finding_id in finding_ids: issue(issues, todo, row.line, "MVS230", "finding IDs must be unique and non-empty")
+        finding_ids.add(finding_id)
+        if task_id not in tasks:
+            issue(issues, todo, row.line, "MVS231", f"finding {finding_id} references unknown task {task_id}")
+            continue
+        finding_states[task_id].append(status)
+        if source not in FINDING_SOURCES: issue(issues, todo, row.line, "MVS236", f"finding {finding_id} has invalid source {source}")
+        if status not in FINDING_STATES: issue(issues, todo, row.line, "MVS232", f"finding {finding_id} has invalid status {status}")
+        if not all((source, expected, actual, scope, finding_evidence)): issue(issues, todo, row.line, "MVS233", f"finding {finding_id} has empty required fields")
+        if status == "resolved" and is_none(resolution): issue(issues, todo, row.line, "MVS234", f"resolved finding {finding_id} requires resolution")
+        if status == "ignored" and not valid_disposition(disposition): issue(issues, todo, row.line, "MVS235", f"ignored finding {finding_id} requires structured disposition")
+
+    for identifier, row in evidence.items():
+        if identifier not in selected or identifier not in tasks:
+            continue
+        input_revision, review, audit, final_revision, checks, evidence_value = row.cells[1:]
+        task = tasks[identifier]
+        archived = identifier in archived_ids
+        if archived:
+            if not DIGEST_PATTERN.fullmatch(input_revision): issue(issues, todo, row.line, "MVS240", f"archived task {identifier} has an invalid input revision")
+            if not (DIGEST_PATTERN.fullmatch(final_revision) or GIT_PATTERN.fullmatch(final_revision)):
+                issue(issues, todo, row.line, "MVS245", f"archived task {identifier} has an invalid final revision format")
+        else:
+            current_input = digest_specs(spec, parse_json_list(task.cells[7], todo, task.line, "Authority inputs", []))
+            if input_revision != current_input: issue(issues, todo, row.line, "MVS240", f"task {identifier} input revision is stale; current={current_input}")
+        if review not in REVIEWS or audit not in REVIEWS: issue(issues, todo, row.line, "MVS241", f"task {identifier} has invalid review or audit state")
+        open_sources = {
+            finding.cells[2]
+            for finding in finding_rows
+            if finding.cells[1] == identifier and finding.cells[3] not in TERMINAL_FINDINGS
+        }
+        if review == "clean" and "review" in open_sources: issue(issues, todo, row.line, "MVS241", f"task {identifier} has clean review with open review findings")
+        if audit == "clean" and "audit" in open_sources: issue(issues, todo, row.line, "MVS241", f"task {identifier} has clean audit with open audit findings")
+        if task.cells[5] == "complete":
+            if any(state_map.get(dep) != "complete" for dep in dependency_map.get(identifier, [])): issue(issues, todo, task.line, "MVS242", f"complete task {identifier} has incomplete dependencies")
+            if any(state not in TERMINAL_FINDINGS for state in finding_states[identifier]): issue(issues, todo, row.line, "MVS243", f"complete task {identifier} has open findings")
+            if review != "clean" or audit != "clean" or is_none(checks) or is_none(evidence_value): issue(issues, todo, row.line, "MVS244", f"complete task {identifier} requires clean review, clean audit, checks, and evidence")
+            if "path:." in scope_map.get(identifier, []): issue(issues, todo, task.line, "MVS227", f"complete task {identifier} requires a narrower implementation scope")
+            if not archived and (not project or not valid_revision(project.implementation, final_revision, scope_map.get(identifier, []))): issue(issues, todo, row.line, "MVS245", f"complete task {identifier} has invalid or stale final revision")
+        elif not is_none(final_revision):
+            issue(issues, todo, row.line, "MVS246", f"non-complete task {identifier} must use final revision none")
+
+    active = [identifier for identifier in tasks if state_map.get(identifier) == "active"]
+    for index, left in enumerate(active):
+        for right in active[index + 1:]:
+            if left not in selected and right not in selected:
+                continue
+            for left_spec in scope_map.get(left, []):
+                for right_spec in scope_map.get(right, []):
+                    if left_spec.startswith("path:") and right_spec.startswith("path:"):
+                        left_path, right_path = PurePosixPath(left_spec[5:]), PurePosixPath(right_spec[5:])
+                        if left_path == right_path or left_path in right_path.parents or right_path in left_path.parents:
+                            issue(issues, todo, tasks[left].line, "MVS247", f"active tasks {left} and {right} have overlapping scopes")
+
+    def visit(identifier: str, stack: set[str], visited: set[str]) -> None:
+        if identifier in stack:
+            issue(issues, todo, tasks[identifier].line, "MVS248", f"task {identifier} has a dependency cycle")
+            return
+        if identifier in visited:
+            return
+        stack.add(identifier)
+        for dependency in dependency_map.get(identifier, []):
+            if dependency in tasks: visit(dependency, stack, visited)
+        stack.remove(identifier)
+        visited.add(identifier)
+    visited: set[str] = set()
+    for identifier in selected: visit(identifier, set(), visited)
+
+    def visit_stage(key: tuple[str, str], stack: set[tuple[str, str]], visited_stages: set[tuple[str, str]]) -> None:
+        if key in stack:
+            issue(issues, plan, plans[key].line, "MVS309", f"stage {key[0]}/{key[1]} has a dependency cycle")
+            return
+        if key in visited_stages:
+            return
+        stack.add(key)
+        for dependency in plan_dependencies.get(key, []): visit_stage(dependency, stack, visited_stages)
+        stack.remove(key)
+        visited_stages.add(key)
+    visited_stages: set[tuple[str, str]] = set()
+    for key in plans: visit_stage(key, set(), visited_stages)
+
+    lines = read_text(todo).splitlines() if todo.is_file() else []
+    headers = [number for number, line in enumerate(lines, 1) if split_row(line) == TASK_HEADER]
+    for number, line in enumerate(lines, 1):
+        if re.match(r"^\s*- \[[ xX~-]\]", line) or number in headers[1:]: issue(issues, todo, number, "MVS249", "TODOs.md contains a second task-state source")
+
+    for key, row in stages.items():
+        delivery, stage, state, current_task, blocker_type, blockers, resume, stage_evidence, disposition = row.cells
+        stage_tasks = [identifier for identifier, task in tasks.items() if tuple(task.cells[2:4]) == key and task.cells[5] != "deferred"]
+        if task_filter and not any(identifier in selected for identifier in stage_tasks):
+            continue
+        if state not in TASK_STATES: issue(issues, progress, row.line, "MVS310", f"stage {delivery}/{stage} has invalid state {state}")
+        if state == "complete" and (not stage_tasks or any(state_map[identifier] != "complete" for identifier in stage_tasks) or is_none(stage_evidence)): issue(issues, progress, row.line, "MVS311", f"complete stage {delivery}/{stage} has incomplete tasks or evidence")
+        if state == "blocked" and (blocker_type == "none" or is_none(blockers) or is_none(resume)): issue(issues, progress, row.line, "MVS312", f"blocked stage {delivery}/{stage} requires blocker fields")
+        if state != "blocked" and (blocker_type != "none" or not is_none(blockers) or not is_none(resume)): issue(issues, progress, row.line, "MVS313", f"non-blocked stage {delivery}/{stage} must clear blocker fields")
+        if state == "deferred" and not valid_disposition(disposition): issue(issues, progress, row.line, "MVS314", f"deferred stage {delivery}/{stage} requires structured disposition")
+        if not is_none(current_task) and current_task not in stage_tasks: issue(issues, progress, row.line, "MVS315", f"stage {delivery}/{stage} has invalid current task {current_task}")
+        if state == "active" and any(stages[dependency].cells[2] != "complete" for dependency in plan_dependencies.get(key, [])): issue(issues, progress, row.line, "MVS316", f"active stage {delivery}/{stage} has incomplete dependencies")
+        if state == "active" and (is_none(current_task) or state_map.get(current_task) != "active"): issue(issues, progress, row.line, "MVS317", f"active stage {delivery}/{stage} requires an active current task")
+        if state != "active" and not is_none(current_task): issue(issues, progress, row.line, "MVS318", f"non-active stage {delivery}/{stage} must clear current task")
+        for identifier in stage_tasks:
+            if state_map.get(identifier) == "active" and state != "active": issue(issues, progress, row.line, "MVS319", f"active task {identifier} requires an active stage")
+
+    for delivery, row in deliveries.items():
+        if task_filter and not any(identifier in selected and tasks[identifier].cells[2] == delivery for identifier in tasks):
+            continue
+        state, stage_json, acceptance, delivery_evidence, disposition = row.cells[1:]
+        declared = parse_json_list(stage_json, progress, row.line, "Stages", issues)
+        actual = [stage for item_delivery, stage in plans if item_delivery == delivery]
+        if set(declared) != set(actual): issue(issues, progress, row.line, "MVS320", f"delivery {delivery} stage mapping differs from the plan")
+        if state not in TASK_STATES: issue(issues, progress, row.line, "MVS321", f"delivery {delivery} has invalid state {state}")
+        if state == "complete" and (any(stages[(delivery, stage)].cells[2] != "complete" for stage in actual) or is_none(acceptance) or is_none(delivery_evidence)): issue(issues, progress, row.line, "MVS322", f"complete delivery {delivery} has incomplete stages or evidence")
+        if state in {"blocked", "deferred"} and not valid_disposition(disposition): issue(issues, progress, row.line, "MVS323", f"{state} delivery {delivery} requires structured disposition")
+        active_stages = [stage for stage in actual if stages[(delivery, stage)].cells[2] == "active"]
+        if active_stages and state != "active": issue(issues, progress, row.line, "MVS324", f"delivery {delivery} must be active while a stage is active")
+        if state == "active" and len(active_stages) != 1: issue(issues, progress, row.line, "MVS325", f"active delivery {delivery} requires exactly one active stage")
+
+    counts = {state: sum(1 for row in task_rows if row.cells[5] == state and (not task_filter or row.cells[0] == task_filter)) for state in TASK_STATES}
+    return emit_result(spec, project, issues, counts, task_filter, emit)
+
+
+def emit_result(spec: Path, project: Project | None, issues: list[Issue], counts: dict[str, int], task_filter: str | None, emit: bool) -> tuple[Project | None, list[Issue], dict[str, int]]:
+    issues.sort(key=lambda item: (str(item.path), item.line, item.code, item.message))
+    if emit:
+        for item in issues:
+            try: display = item.path.relative_to(spec)
+            except ValueError: display = item.path
+            print(f"{display}:{item.line}: {item.code} {item.message}")
+        if issues: print(f"Found {len(issues)} error{'s' if len(issues) != 1 else ''}.")
+        else:
+            label = f'Task "{task_filter}" diagnostic' if task_filter else "MVP-spec check"
+            print(f"{label} passed: {sum(counts.values())} tasks, implementation={project.implementation if project else 'unknown'}")
+    return project, issues, counts
+
+
+def initial_documents(spec: Path, implementation: Path) -> dict[str, str]:
+    relative = os.path.relpath(implementation, spec)
+    authorities = '["path:PRD.md", "path:feature-doc.md", "path:code-design.md"]'
+    return {
+        "AGENTS.md": spec_rules() + "\n",
+        "GOAL.md": f"# Goal\n\n{WORKSPACE_MARKER}\n\n- Specification root: `.`\n- Implementation root: `{relative}`\n\nDefine source precedence and the active objective.\n",
+        "PRD.md": "# Product Requirements\n\nDefine the MVP, later deliveries, non-goals, and final acceptance.\n",
+        "feature-doc.md": "# Feature Specification\n\nDefine behavior, exceptions, and feature acceptance.\n",
+        "code-design.md": "# Code Design\n\nDefine architecture, boundaries, security, testing, and deployment constraints.\n",
+        "implementation-plan.md": f"# Implementation Plan\n\n{PLAN_MARKER}\n\n| {' | '.join(PLAN_HEADER)} |\n| {' | '.join('---' for _ in PLAN_HEADER)} |\n| MVP | S0 | 0 | [] | Specification baseline is complete |\n",
+        "TODOs.md": f"# Tasks\n\n{TASK_MARKER}\n\n| {' | '.join(TASK_HEADER)} |\n| {' | '.join('---' for _ in TASK_HEADER)} |\n| INIT-01 | Complete the specification baseline | MVP | S0 | P0 | pending | [] | {authorities} | [\"path:.\"] | Every authority is complete and consistent | none | none | none | none |\n\n{EVIDENCE_MARKER}\n\n| {' | '.join(EVIDENCE_HEADER)} |\n| {' | '.join('---' for _ in EVIDENCE_HEADER)} |\n| INIT-01 | __INPUT_REVISION__ | pending | pending | none | none | none |\n\n{FINDING_MARKER}\n\n| {' | '.join(FINDING_HEADER)} |\n| {' | '.join('---' for _ in FINDING_HEADER)} |\n",
+        "PROGRESS.md": f"# Progress\n\n{DELIVERY_MARKER}\n\n| {' | '.join(DELIVERY_HEADER)} |\n| {' | '.join('---' for _ in DELIVERY_HEADER)} |\n| MVP | pending | [\"S0\"] | End-to-end MVP acceptance | none | none |\n\n{STAGE_MARKER}\n\n| {' | '.join(STAGE_HEADER)} |\n| {' | '.join('---' for _ in STAGE_HEADER)} |\n| MVP | S0 | pending | none | none | none | none | none | none |\n",
+        "RETROSPECTIVE.md": "# Retrospective\n\nRecord verified lessons, root causes, and evidence.\n",
+        "workflow-optimization.md": "# Workflow Optimization\n\nDefine workflow, routing, metrics, and process review rules.\n",
+        "README.md": f"# MVP Specification Package\n\nSpecification workspace: `{spec}`\n\nImplementation workspace: `{implementation}`\n",
+    }
+
+
+def initialize(spec: Path, implementation: Path) -> int:
+    reserved = [spec / "AGENTS.md", *(spec / name for name in REQUIRED_DOCS)]
+    if detect_schema(spec) != SCHEMA and any(path.exists() for path in reserved):
+        print(f"Initialization refused: older schema or unmanaged authorities require $dev-mvp-spec --migrate <spec-path> (target schema {SCHEMA}).", file=sys.stderr)
+        return 1
+    implementation.mkdir(parents=True, exist_ok=True)
+    if detect_schema(spec) != SCHEMA:
+        for name, content in initial_documents(spec, implementation).items():
+            path = spec / name
+            if not path.exists(): atomic_write(path, content)
+        todos = spec / "TODOs.md"
+        current = digest_specs(spec, ["path:PRD.md", "path:feature-doc.md", "path:code-design.md"])
+        atomic_write(todos, read_text(todos).replace("__INPUT_REVISION__", current))
+    if not refresh_block(spec / "AGENTS.md", SPEC_START, SPEC_END, spec_rules(), spec):
+        return 1
+    if not refresh_block(
+        implementation / "AGENTS.md",
+        IMPL_START,
+        IMPL_END,
+        implementation_rules(os.path.relpath(spec, implementation)),
+        implementation,
+    ):
+        return 1
+    project, issues, _ = check_project(spec, implementation)
+    if issues or not project: return 1
+    register(project)
+    return 0
+
+
+def status(spec: Path, task_filter: str | None) -> int:
+    _, issues, counts = check_project(spec, task_filter=task_filter, emit=False)
+    if issues:
+        check_project(spec, task_filter=task_filter)
+        return 1
+    tasks = parse_table(spec / "TODOs.md", TASK_MARKER, TASK_HEADER, [], "MVS200")
+    print("MVP-spec task state:")
+    for row in tasks:
+        if not task_filter or row.cells[0] == task_filter: print(f"- {row.cells[0]}: delivery={row.cells[2]}, stage={row.cells[3]}, priority={row.cells[4]}, state={row.cells[5]}")
+    print("TASK: " + ", ".join(f"{state}={counts[state]}" for state in TASK_STATES))
+    findings = parse_table(spec / "TODOs.md", FINDING_MARKER, FINDING_HEADER, [], "MVS202")
+    finding_counts = {state: sum(1 for row in findings if row.cells[3] == state and (not task_filter or row.cells[1] == task_filter)) for state in FINDING_STATES}
+    print("FINDING: " + ", ".join(f"{state}={finding_counts[state]}" for state in FINDING_STATES))
+    evidence = parse_table(spec / "TODOs.md", EVIDENCE_MARKER, EVIDENCE_HEADER, [], "MVS201")
+    review_counts = {state: sum(1 for row in evidence if row.cells[2] == state and (not task_filter or row.cells[0] == task_filter)) for state in sorted(REVIEWS)}
+    audit_counts = {state: sum(1 for row in evidence if row.cells[3] == state and (not task_filter or row.cells[0] == task_filter)) for state in sorted(REVIEWS)}
+    print("REVIEW: " + ", ".join(f"{state}={review_counts[state]}" for state in sorted(REVIEWS)))
+    print("AUDIT: " + ", ".join(f"{state}={audit_counts[state]}" for state in sorted(REVIEWS)))
+    return 0
+
+
+def change_state(spec: Path, task_id: str | None, mode: str) -> int:
+    _, issues, _ = check_project(spec, emit=False)
+    if issues:
+        check_project(spec)
+        return 1
+    path = spec / "TODOs.md"
+    rows = parse_table(path, TASK_MARKER, TASK_HEADER, [], "MVS200")
+    expected_states, replacement = ({"active"}, "paused") if mode == "pause" else ({"paused", "blocked"}, "active")
+    eligible = [row for row in rows if row.cells[5] in expected_states]
+    if task_id is None:
+        print(f"MVP-spec {mode} tasks:")
+        for row in eligible: print(f"- {row.cells[0]}: delivery={row.cells[2]}, stage={row.cells[3]}, state={row.cells[5]}")
+        if not eligible: print("- none")
+        return 0
+    matches = [row for row in eligible if row.cells[0] == task_id]
+    if len(matches) != 1:
+        print(f'dev-mvp-spec: task "{task_id}" is not eligible for --{mode}', file=sys.stderr)
+        return 1
+    progress = spec / "PROGRESS.md"
+    todo_original, progress_original = read_text(path), read_text(progress)
+    todo_lines, progress_lines = todo_original.splitlines(), progress_original.splitlines()
+    row = matches[0]
+    previous = row.cells[5]
+    cells = row.cells.copy(); cells[5] = replacement
+    if mode == "resume":
+        cells[10:14] = ["none", "none", "none", "none"]
+    todo_lines[row.line - 1] = "| " + " | ".join(cells) + " |"
+
+    stage_rows = parse_table(progress, STAGE_MARKER, STAGE_HEADER, [], "MVS302")
+    delivery_rows = parse_table(progress, DELIVERY_MARKER, DELIVERY_HEADER, [], "MVS301")
+    delivery, stage = row.cells[2], row.cells[3]
+    stage_row = next(item for item in stage_rows if item.cells[:2] == [delivery, stage])
+    stage_cells = stage_row.cells.copy()
+    if mode == "pause" and stage_cells[3] == task_id:
+        other_active = next((item.cells[0] for item in rows if item.cells[0] != task_id and item.cells[2:4] == [delivery, stage] and item.cells[5] == "active"), None)
+        if other_active:
+            stage_cells[3] = other_active
+        else:
+            stage_cells[2], stage_cells[3] = "paused", "none"
+    elif mode == "resume":
+        stage_cells[2], stage_cells[3] = "active", task_id
+        stage_cells[4:7] = ["none", "none", "none"]
+        stage_cells[8] = "none"
+    progress_lines[stage_row.line - 1] = "| " + " | ".join(stage_cells) + " |"
+
+    delivery_row = next(item for item in delivery_rows if item.cells[0] == delivery)
+    delivery_cells = delivery_row.cells.copy()
+    stage_states = {
+        (item.cells[1]): (stage_cells[2] if item.cells[1] == stage else item.cells[2])
+        for item in stage_rows if item.cells[0] == delivery
+    }
+    if mode == "pause" and delivery_cells[1] == "active" and "active" not in stage_states.values():
+        delivery_cells[1] = "paused"
+    elif mode == "resume":
+        delivery_cells[1] = "active"
+        delivery_cells[5] = "none"
+    progress_lines[delivery_row.line - 1] = "| " + " | ".join(delivery_cells) + " |"
+
+    lock_path = spec / ".dev-mvp-spec" / "state.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with locked_file(lock_path):
+        atomic_write(path, "\n".join(todo_lines) + "\n")
+        atomic_write(progress, "\n".join(progress_lines) + "\n")
+        _, candidate_issues, _ = check_project(spec, emit=False)
+        if candidate_issues:
+            atomic_write(path, todo_original)
+            atomic_write(progress, progress_original)
+            for item in candidate_issues:
+                print(f"{item.path}:{item.line}: {item.code} {item.message}", file=sys.stderr)
+            print("State transition refused; authority files were restored.", file=sys.stderr)
+            return 1
+    print(f"{task_id}: {previous} -> {replacement}")
+    return 0
+
+
+def mvp_handoff_snapshot(spec: Path, task_id: str) -> tuple[dict[str, object] | None, list[str]]:
+    errors: list[str] = []
+    project, project_issues, _ = check_project(spec, task_filter=task_id, emit=False)
+    if project_issues or project is None:
+        return None, [f"project check failed: {item.code} {item.message}" for item in project_issues]
+    tasks = {row.cells[0]: row for row in parse_table(spec / "TODOs.md", TASK_MARKER, TASK_HEADER, [], "MVS200")}
+    task = tasks.get(task_id)
+    if task is None:
+        return None, [f"unknown task: {task_id}"]
+    dependencies = parse_json_list(task.cells[6], spec / "TODOs.md", task.line, "Dependencies", [])
+    authorities = parse_json_list(task.cells[7], spec / "TODOs.md", task.line, "Authority inputs", [])
+    scope = parse_json_list(task.cells[8], spec / "TODOs.md", task.line, "Implementation scope", [])
+    evidence_rows = {row.cells[0]: row for row in parse_table(spec / "TODOs.md", EVIDENCE_MARKER, EVIDENCE_HEADER, [], "MVS201")}
+    evidence = evidence_rows.get(task_id)
+    required_checks: list[str] = []
+    if evidence and not is_none(evidence.cells[5]):
+        required_checks = parse_json_list(evidence.cells[5], spec / "TODOs.md", evidence.line, "Checks", [])
+    if not required_checks:
+        errors.append("task evidence Checks must declare a non-empty JSON command array before handoff")
+    state = {identifier: row.cells[5] for identifier, row in tasks.items()}
+    incomplete = [identifier for identifier in dependencies if state.get(identifier) != "complete"]
+    if incomplete:
+        errors.append("incomplete dependencies: " + ", ".join(incomplete))
+    stages = {(row.cells[0], row.cells[1]): row for row in parse_table(spec / "PROGRESS.md", STAGE_MARKER, STAGE_HEADER, [], "MVS302")}
+    stage = stages.get((task.cells[2], task.cells[3]))
+    if stage is None or stage.cells[2] != "active" or stage.cells[3] != task_id:
+        errors.append("task does not belong to the active stage/current task")
+    head = subprocess.run(["git", "-C", str(project.implementation), "rev-parse", "HEAD"], check=False, capture_output=True, text=True)
+    base_commit = head.stdout.strip() if head.returncode == 0 else ""
+    if not base_commit:
+        errors.append("implementation workspace requires a base Git commit before handoff")
+    revisions = {value: digest_specs(spec, [value]) for value in authorities}
+    blockers = [] if is_none(task.cells[11]) else [clean(task.cells[11])]
+    snapshot: dict[str, object] = {
+        "project_path": str(spec.resolve()),
+        "implementation_path": str(project.implementation),
+        "task_id": task_id,
+        "delivery_id": clean(task.cells[2]),
+        "stage_id": clean(task.cells[3]),
+        "task_state": clean(task.cells[5]),
+        "priority": clean(task.cells[4]),
+        "input_revision": revisions,
+        "implementation_scope": scope,
+        "dependencies": dependencies,
+        "blockers": blockers,
+        "required_checks": required_checks,
+        "acceptance_criteria": [clean(task.cells[9])] if not is_none(task.cells[9]) else [],
+        "base_commit": base_commit,
+    }
+    return snapshot, errors
+
+
+def paths_within_scope(paths: list[str], scope: list[str]) -> bool:
+    roots = [PurePosixPath(value[5:]) for value in scope if value.startswith("path:")]
+    return bool(roots) and all(any(PurePosixPath(path) == root or root in PurePosixPath(path).parents for root in roots) for path in paths)
+
+
+def commit_range_files(root: Path, base: str, commit: str) -> list[str] | None:
+    for ancestor, descendant in ((base, commit), (commit, "HEAD")):
+        if subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", ancestor, descendant], check=False, capture_output=True).returncode:
+            return None
+    result = subprocess.run(["git", "-C", str(root), "diff", "--name-only", f"{base}..{commit}"], check=False, capture_output=True, text=True)
+    files = sorted(line for line in result.stdout.splitlines() if line)
+    return files if result.returncode == 0 and files else None
+
+
+def mvp_handoff_errors(spec: Path, record: dict[str, object], duplicates: dict[str, list[str]], require_anchor: bool = True) -> list[str]:
+    verification, receipt_errors = load_verification(spec, record)
+    errors = receipt_errors + validate_contract(record, "dev-mvp-spec", verification)
+    if require_anchor:
+        errors.extend(handoff_anchor_errors(spec, record, verification))
+    task_id = record.get("task_id")
+    if not isinstance(task_id, str):
+        return errors
+    snapshot, snapshot_errors = mvp_handoff_snapshot(spec, task_id)
+    errors.extend(snapshot_errors)
+    if snapshot:
+        for key in ("project_path", "implementation_path", "task_id", "delivery_id", "stage_id", "task_state", "priority", "input_revision", "implementation_scope", "dependencies", "blockers", "required_checks", "acceptance_criteria"):
+            if record.get(key) != snapshot[key]:
+                errors.append(f"expired: {key} differs from current authority")
+    if task_id in duplicates:
+        errors.append("conflict: multiple active handoffs: " + ", ".join(duplicates[task_id]))
+    if record.get("handoff_state") in {"conflict", "expired", "blocked"}:
+        errors.append(f"handoff state {record.get('handoff_state')} is not executable")
+    returned = record.get("return")
+    if record.get("handoff_state") in {"returned", "verified"}:
+        if not isinstance(returned, dict):
+            errors.append("returned handoff requires return evidence")
+        elif snapshot:
+            commit = returned.get("implementation_commit")
+            revision = f"git:{commit}" if isinstance(commit, str) and not commit.startswith("git:") else str(commit)
+            root = Path(str(snapshot["implementation_path"]))
+            if not valid_revision(Path(str(snapshot["implementation_path"])), revision, list(snapshot["implementation_scope"])):
+                errors.append("implementation commit is stale or outside scope")
+            actual_files = commit_range_files(root, str(record.get("base_commit", "")), str(commit).removeprefix("git:")) if isinstance(commit, str) else None
+            if actual_files is None or not paths_within_scope(actual_files, list(snapshot["implementation_scope"])):
+                errors.append("implementation commit range is empty, unreachable, or outside scope")
+            changed = returned.get("changed_files")
+            if actual_files is not None and (not isinstance(changed, list) or sorted(changed) != actual_files):
+                errors.append("changed_files differ from the Git commit range")
+            expected_digest = digest_specs(Path(str(snapshot["implementation_path"])), list(snapshot["implementation_scope"]))
+            if returned.get("implementation_scope_digest") != expected_digest:
+                errors.append("implementation scope digest drifted")
+            if returned.get("findings"):
+                errors.append("returned evidence contains findings")
+            findings = parse_table(spec / "TODOs.md", FINDING_MARKER, FINDING_HEADER, [], "MVS202")
+            open_findings = [row.cells[0] for row in findings if row.cells[1] == task_id and row.cells[3] not in TERMINAL_FINDINGS]
+            if open_findings:
+                errors.append("open findings prevent verification: " + ", ".join(open_findings))
+    return errors
+
+
+def handoff_command(spec: Path, mode: str, task_id: str | None = None) -> int:
+    records, load_errors = load_handoffs(spec)
+    duplicates = duplicate_active(records)
+    if mode == "status":
+        unhealthy = bool(load_errors)
+        for error in load_errors:
+            print(error)
+        if not records:
+            print("MVP-spec handoffs: none")
+        for record in records:
+            errors = mvp_handoff_errors(spec, record, duplicates)
+            unhealthy = unhealthy or bool(errors)
+            verification, receipt_errors = load_verification(spec, record)
+            contract_errors = receipt_errors + validate_contract(record, "dev-mvp-spec", verification)
+            effective = "invalid" if contract_errors else "conflict" if any(item.startswith("conflict:") for item in errors) else "expired" if any(item.startswith("expired:") for item in errors) else "invalid" if errors else record.get("handoff_state")
+            print(f"- {record.get('handoff_id', 'unknown')}: task={record.get('task_id', 'unknown')}, state={record.get('handoff_state', 'invalid')}, effective={effective}")
+        return 1 if unhealthy else 0
+    if not task_id:
+        print(f"dev-mvp-spec: --handoff-{mode} requires --task", file=sys.stderr)
+        return 2
+    selected = select_task(records, task_id)
+    active_selected = [record for record in selected if record.get("handoff_state") in ACTIVE_STATES]
+    if active_selected:
+        selected = active_selected
+    elif selected:
+        selected = [max(selected, key=lambda record: str(record.get("issued_at", "")))]
+    if len(selected) != 1:
+        print(f"dev-mvp-spec: expected exactly one handoff for task {task_id}; found {len(selected)}", file=sys.stderr)
+        return 1
+    errors = load_errors + mvp_handoff_errors(spec, selected[0], duplicates)
+    if errors:
+        for error in errors:
+            print(f"handoff: {error}", file=sys.stderr)
+        return 1
+    if mode == "export":
+        print(json.dumps(public_record(selected[0]), indent=2, sort_keys=True))
+    else:
+        print(f"Handoff check passed: {selected[0]['handoff_id']} task={task_id}")
+    return 0
+
+
+def doctor(spec: Path | None) -> int:
+    skill_root = Path(__file__).resolve().parents[1]
+    required = ["SKILL.md", "README.md", "usage.md", "cli.md", "agents/openai.yaml", "docs/AGENTS-MVP-SPEC.md", "docs/AGENTS-MVP-IMPLEMENTATION.md", "references/agent-contracts.md", "references/project-format.md", "scripts/dev-mvp-spec", "scripts/dev-mvp-spec.cmd", "scripts/handoff_contract.py"]
+    errors = [f"missing package file: {name}" for name in required if not (skill_root / name).is_file()]
+    help_text = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--help"], check=False, capture_output=True, text=True).stdout
+    documents = "\n".join(read_text(skill_root / name) for name in ("SKILL.md", "README.md", "usage.md", "cli.md") if (skill_root / name).is_file())
+    for flag in ("--init", "--list-projects", "--check", "--status", "--pause", "--resume", "--archive", "--handoff-status", "--handoff-seal", "--handoff-check", "--handoff-export", "--doctor", "--implementation-path", "--task"):
+        if flag not in help_text or flag not in documents:
+            errors.append(f"mode documentation mismatch: {flag}")
+    for source in (Path(__file__).resolve(), Path(__file__).with_name("handoff_contract.py")):
+        try:
+            compile(read_text(source), str(source), "exec")
+        except SyntaxError as error:
+            errors.append(f"Python compilation failed: {error}")
+    if os.environ.get("DEV_SKILL_DOCTOR_CHILD") != "1":
+        environment = os.environ.copy(); environment["DEV_SKILL_DOCTOR_CHILD"] = "1"; environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        tests = subprocess.run([sys.executable, "-m", "unittest", "scripts/tests/test_dev_mvp_spec.py"], cwd=skill_root, env=environment, check=False, capture_output=True, text=True)
+        if tests.returncode:
+            errors.append("unit tests failed")
+    registered: list[Path] = []
+    for entry in load_registry():
+        if detect_schema(Path(entry["specification"])) == "unavailable" or not Path(entry["implementation"]).is_dir():
+            errors.append(f"stale/unavailable registry entry: {entry['specification']}")
+        else:
+            registered.append(Path(entry["specification"]))
+    targets = [spec] if spec else registered
+    for target in targets:
+        _, project_errors, _ = check_project(target, emit=False)
+        errors.extend(f"project: {item.code} {item.message}" for item in project_errors)
+        records, handoff_load_errors = load_handoffs(target)
+        errors.extend(handoff_load_errors)
+        duplicates = duplicate_active(records)
+        errors.extend(f"handoff conflict for {task}: {', '.join(ids)}" for task, ids in duplicates.items())
+        for record in records:
+            errors.extend(f"handoff {record.get('handoff_id', 'unknown')}: {item}" for item in mvp_handoff_errors(target, record, duplicates))
+    for error in errors:
+        print(f"ERROR: {error}")
+    print(f"Doctor {'failed' if errors else 'passed'}: dev-mvp-spec ({len(errors)} issues)")
+    return 1 if errors else 0
+
+
+def resolve(raw: str) -> Path:
+    path = Path(raw).expanduser().resolve()
+    if not path.is_dir(): raise ValueError(f"project path is not a directory: {path}")
+    return path
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    epilog = (
+        "Examples (常用示例):\n"
+        "  dev-mvp-spec --init /path/spec --implementation-path /path/impl # 初始化 spec 与实现联动工作区\n"
+        "  dev-mvp-spec --list-projects                                    # 列出已注册 spec 项目\n"
+        "  dev-mvp-spec --check /path/spec --task T1                       # 校验 spec 与任务状态\n"
+        "  dev-mvp-spec --status /path/spec --task T1                      # 查看指定任务进度\n"
+        "  dev-mvp-spec --handoff-seal /path/spec --task T1                # 封存任务交接清单\n"
+        "  dev-mvp-spec --doctor /path/spec                                # 诊断配置与工作区健康状态\n"
+    )
+    parser = argparse.ArgumentParser(
+        prog="dev-mvp-spec",
+        description="dev-mvp-spec MVP 规格与实现工作流管理工具（初始化、校验、状态流转、归档、交接与诊断）。",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--init", metavar="SPEC_PATH", dest="init_path", help="初始化 MVP 规格工作区并关联实现目录")
+    mode.add_argument("--list-projects", action="store_true", help="列出所有已注册的 dev-mvp-spec 项目")
+    mode.add_argument("--check", metavar="SPEC_PATH", dest="check_path", help="校验规格账本与实现对齐情况（可配 --task/--implementation-path）")
+    mode.add_argument("--status", metavar="SPEC_PATH", dest="status_path", help="查看规格或指定任务当前状态（可配 --task）")
+    mode.add_argument("--pause", metavar="SPEC_PATH", dest="pause_path", help="将指定任务切换为暂停态（可配 --task）")
+    mode.add_argument("--resume", metavar="SPEC_PATH", dest="resume_path", help="恢复指定任务运行态（可配 --task）")
+    mode.add_argument("--archive", metavar="SPEC_PATH", dest="archive_path", help="归档已完成的任务记录（须配合 --task）")
+    mode.add_argument("--handoff-status", metavar="SPEC_PATH", dest="handoff_status_path", help="查看规格工作区交接状态")
+    mode.add_argument("--handoff-seal", metavar="SPEC_PATH", dest="handoff_seal_path", help="封存指定任务交接清单（须配合 --task）")
+    mode.add_argument("--handoff-check", metavar="SPEC_PATH", dest="handoff_check_path", help="校验指定任务交接完整性（须配合 --task）")
+    mode.add_argument("--handoff-export", metavar="SPEC_PATH", dest="handoff_export_path", help="导出指定任务交接包（须配合 --task）")
+    mode.add_argument("--doctor", nargs="?", const="", metavar="SPEC_PATH", dest="doctor_path", help="执行环境与可选规格工作区的健康诊断")
+    parser.add_argument("--implementation-path", metavar="PATH", help="显式指定关联实现仓库路径")
+    parser.add_argument("--task", metavar="TASK_ID", help="指定目标任务 ID（用于 --check/--status/--pause/--resume/--archive/--handoff-seal/--handoff-check/--handoff-export）")
+    args = parser.parse_args(argv); args.parser = parser
+    if args.task and not (args.check_path or args.status_path or args.pause_path or args.resume_path or args.archive_path or args.handoff_seal_path or args.handoff_check_path or args.handoff_export_path): parser.error("--task requires a task-aware mode")
+    if (args.handoff_seal_path or args.handoff_check_path or args.handoff_export_path) and not args.task: parser.error("--handoff-seal, --handoff-check and --handoff-export require --task")
+    if args.list_projects and (args.task or args.implementation_path): parser.error("--list-projects does not accept project options")
+    if args.implementation_path and not (args.init_path or args.check_path or args.archive_path): parser.error("--implementation-path requires --init, --check, or --archive")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        if args.list_projects: return list_projects()
+        if args.doctor_path is not None:
+            return doctor(resolve(args.doctor_path) if args.doctor_path else None)
+        raw = args.init_path or args.check_path or args.status_path or args.pause_path or args.resume_path or args.archive_path or args.handoff_status_path or args.handoff_seal_path or args.handoff_check_path or args.handoff_export_path
+        if raw is None:
+            args.parser.print_help(); return 0
+        spec = resolve(raw)
+        implementation = Path(args.implementation_path).expanduser().resolve() if args.implementation_path else None
+        if args.init_path:
+            inferred = implementation or spec.parent / (spec.name[:-5] if spec.name.endswith("-spec") else f"{spec.name}-implementation")
+            return initialize(spec, inferred)
+        if args.check_path: return 1 if check_project(spec, implementation, args.task)[1] else 0
+        if args.status_path: return status(spec, args.task)
+        if args.archive_path:
+            if not args.task: args.parser.error("--archive requires --task")
+            if check_project(spec, implementation)[1]: return 1
+            todo = spec / "TODOs.md"
+            original_todo = read_text(todo)
+            lines = original_todo.splitlines()
+            task = next((row for row in parse_table(todo, TASK_MARKER, TASK_HEADER, [], "MVS200") if row.cells[0] == args.task), None)
+            if task is None or task.cells[5] != "complete":
+                print("--archive requires a complete task", file=sys.stderr); return 1
+            tables = {
+                TASK_MARKER: (TASK_HEADER, task.cells[0]),
+                EVIDENCE_MARKER: (EVIDENCE_HEADER, args.task),
+                FINDING_MARKER: (FINDING_HEADER, args.task),
+            }
+            archive = spec / "archive" / f"TODOs-{args.task}.md"
+            if archive.exists():
+                print(f"archive already exists: {archive}", file=sys.stderr); return 1
+            extracted: dict[str, list[str]] = {}
+            kept_lines = lines[:]
+            for marker, (header, key) in tables.items():
+                rows = parse_table(todo, marker, header, [], "MVS200")
+                selected = [row for row in rows if row.cells[0 if marker != FINDING_MARKER else 1] == key]
+                extracted[marker] = ["| " + " | ".join(header) + " |", "| " + " | ".join("---" for _ in header) + " |", *["| " + " | ".join(row.cells) + " |" for row in selected]]
+                selected_lines = {row.line for row in selected}
+                marker_index = next(i for i, line in enumerate(kept_lines) if line.strip() == marker)
+                header_line = marker_index + 2
+                cursor = header_line + 2
+                while cursor <= len(kept_lines) and kept_lines[cursor - 1].startswith("|"):
+                    if cursor in selected_lines: kept_lines[cursor - 1] = ""
+                    cursor += 1
+            body = "# Archived task: " + args.task + "\n\n" + "\n\n".join(marker + "\n\n" + "\n".join(rows) for marker, rows in extracted.items()) + "\n"
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(archive, body)
+            atomic_write(todo, "\n".join(kept_lines) + "\n")
+            if check_project(spec, implementation)[1]:
+                atomic_write(todo, original_todo)
+                archive.unlink(missing_ok=True)
+                return 1
+            return 0
+        if args.handoff_status_path: return handoff_command(spec, "status")
+        if args.handoff_seal_path: return seal_handoff(spec, args.task)
+        if args.handoff_check_path: return handoff_command(spec, "check", args.task)
+        if args.handoff_export_path: return handoff_command(spec, "export", args.task)
+        if args.pause_path: return change_state(spec, args.task, "pause")
+        return change_state(spec, args.task, "resume")
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as error:
+        print(f"dev-mvp-spec: {error}", file=sys.stderr); return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
