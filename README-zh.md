@@ -5,8 +5,8 @@
 面向 AI Coding Agent 的 Schema 4 MVP 规格工作区与配对实现工作区编排技能。
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
-[![CI](https://github.com/viggo-pod/dev-mvp-spec/actions/workflows/ci.yml/badge.svg)](https://github.com/viggo-pod/dev-mvp-spec/actions/workflows/ci.yml)
-[![Skills](https://skills.sh/b/viggo-pod/dev-mvp-spec)](https://www.skills.sh/viggo-pod/dev-mvp-spec/dev-mvp-spec)
+[![CI](https://github.com/cycliclab/dev-mvp-spec/actions/workflows/ci.yml/badge.svg)](https://github.com/cycliclab/dev-mvp-spec/actions/workflows/ci.yml)
+[![Skills](https://skills.sh/b/cycliclab/dev-mvp-spec)](https://www.skills.sh/cycliclab/dev-mvp-spec/dev-mvp-spec)
 [![Python 3](https://img.shields.io/badge/python-3.9%2B-blue.svg)](skills/dev-mvp-spec/scripts/dev-mvp-spec)
 
 **[English](README.md) · [简体中文](README-zh.md)**
@@ -30,7 +30,7 @@
 
 ```bash
 # 通过 skills CLI 安装
-npx skills add viggo-pod/dev-mvp-spec
+npx skills add cycliclab/dev-mvp-spec
 
 # 或手动复制
 cp -r skills/dev-mvp-spec ~/.agents/skills/

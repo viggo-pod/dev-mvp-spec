@@ -3,7 +3,7 @@ name: dev-mvp-spec
 description: Initialize, register, migrate, check, inspect, run, pause, resume, archive, or orchestrate a schema 4 MVP specification workspace and its paired implementation workspace.
 license: MIT
 metadata:
-  author: viggo-pod
+  author: cycliclab
   category: workflow-orchestration
   tags: [MVP, Specification, Schema4, Orchestration]
 ---
